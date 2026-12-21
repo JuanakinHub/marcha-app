@@ -354,4 +354,96 @@ function mountMarchaTests(root,rpc,kind){
  };
 })();
 
-</script></body></html>
+</script>
+<script>
+/* MARCHA SOS: extension independiente. No modifica render, comandos ni contrasenas.
+   Solo lee mensajes entrantes del bot ya verificado por login(). */
+(function(){
+  'use strict';
+  const style=document.createElement('style');
+  style.textContent='#marcha-sos-alert{position:sticky;top:0;z-index:20;max-width:740px;margin:12px auto;padding:13px 15px;border:2px solid #b91c1c;border-radius:12px;background:#fff3f3;color:#4b1010;box-shadow:0 3px 14px #0002;font:inherit}#marcha-sos-alert[hidden]{display:none}#marcha-sos-alert[data-ended="true"]{border-color:#64748b;background:#f1f5f9;color:#243145}#marcha-sos-alert p{margin:5px 0}#marcha-sos-alert button,#marcha-sos-alert a{display:inline-block;margin:5px 8px 0 0;padding:8px 12px;border:1px solid currentColor;border-radius:6px;background:#fff;color:#781919;cursor:pointer;text-decoration:none;font:inherit;font-weight:600}#marcha-sos-alert iframe{display:block;width:100%;height:230px;border:0;margin-top:8px}#marcha-sos-alert [hidden]{display:none}';
+  document.head.appendChild(style);
+  const panel=document.createElement('aside');
+  panel.id='marcha-sos-alert';panel.hidden=true;panel.setAttribute('role','status');panel.setAttribute('aria-live','polite');
+  const app=document.getElementById('app');app.before(panel);
+  const reopen=document.createElement('button');reopen.type='button';reopen.hidden=true;
+  reopen.textContent='Ver último aviso SOS';reopen.className='wide';app.before(reopen);
+  const title=document.createElement('strong'), detail=document.createElement('p'), gps=document.createElement('p'), stamp=document.createElement('p');
+  const open=document.createElement('a'), embed=document.createElement('button'), dismiss=document.createElement('button'), map=document.createElement('div'), warning=document.createElement('p');
+  open.target='_blank';open.rel='noopener noreferrer';open.textContent='Abrir en Google Maps';embed.type='button';embed.textContent='Mostrar mapa aquí';dismiss.type='button';dismiss.textContent='Ocultar aviso';warning.textContent='Alerta de la muleta: comprueba el estado de la persona. No sustituye a los servicios de emergencia.';
+  for(const el of [title,detail,stamp,gps,open,embed,dismiss,map,warning])panel.appendChild(el);
+  let owner=null,lastId=0,current=null,busy=false,hidden=false,expanded=false,positionKey='';
+  function coord(p){return typeof p.lat==='number'&&Number.isFinite(p.lat)&&p.lat>=-90&&p.lat<=90&&typeof p.lon==='number'&&Number.isFinite(p.lon)&&p.lon>=-180&&p.lon<=180;}
+  function parse(m){
+    if(m.out||typeof m.message!=='string')return null;
+    // Unicamente chat privado del bot verificado; nunca mensajes salientes.
+    if(m.senderId!=null&&String(m.senderId)!==BOT_ID)return null;
+    const line=m.message.split('\n').find(x=>x.startsWith('SC_SOS '));
+    if(!line)return null;
+    try{
+      const p=JSON.parse(line.slice(7));
+      if(p.v!==1||p.device!=='ESP32'||typeof p.active!=='boolean'||typeof p.ts!=='number'||!Number.isFinite(p.ts))return null;
+      if(!(p.active?['inicio','repetido','posicion'].includes(p.event):['cancelado','tiempo'].includes(p.event)))return null;
+      return p;
+    }catch(_){return null;}
+  }
+  function reset(){
+    lastId=0;current=null;hidden=false;expanded=false;positionKey='';panel.hidden=true;reopen.hidden=true;map.replaceChildren();
+    open.removeAttribute('href');
+  }
+  function show(){
+    panel.hidden=!current||hidden||!owner;reopen.hidden=!(current&&hidden&&owner);
+    if(panel.hidden)return;
+    const p=current;
+    panel.dataset.ended=String(!p.active);
+    title.textContent=p.active?(Date.now()-p.ts>600000?'SOS anterior · Estado no confirmado':'🚨 ALERTA SOS · MARCHA'):'SOS finalizado · MARCHA';
+    detail.textContent=p.active?'La muleta ESP32 ha comunicado un SOS.':(p.event==='cancelado'?'Cancelado en la muleta.':'Fin del periodo de transmisión; no confirma el estado de la persona.');
+    stamp.textContent='Evento: '+new Date(p.ts).toLocaleString('es-ES')+(Date.now()-p.ts>120000?' (evento anterior; verificar vigencia)':'');
+    const has=p.active&&coord(p);
+    gps.textContent=has?(p.gps_valido===true?'Ubicación válida al emitir: ':'Última ubicación conocida (no actual): ')+p.lat.toFixed(6)+', '+p.lon.toFixed(6)+(Number.isFinite(p.gps_edad_s)?' · antigüedad '+p.gps_edad_s+' s':''):(p.active?'A la espera de una ubicación GPS disponible.':'');
+    open.hidden=embed.hidden=!has;
+    if(!has){map.replaceChildren();positionKey='';expanded=false;open.removeAttribute('href');return;}
+    const coords=p.lat.toFixed(6)+','+p.lon.toFixed(6);
+    open.href='https://maps.google.com/?q='+encodeURIComponent(coords);
+    if(expanded&&positionKey!==coords){
+      const frame=document.createElement('iframe');frame.title='Ubicación SOS';frame.referrerPolicy='no-referrer';
+      frame.src='https://maps.google.com/maps?q='+encodeURIComponent(coords)+'&z=16&output=embed';map.replaceChildren(frame);positionKey=coords;
+    }
+  }
+  embed.onclick=()=>{expanded=!expanded;embed.textContent=expanded?'Ocultar mapa':'Mostrar mapa aquí';if(!expanded){map.replaceChildren();positionKey='';}show();};
+  dismiss.onclick=()=>{hidden=true;expanded=false;positionKey='';map.replaceChildren();show();};
+  reopen.onclick=()=>{hidden=false;show();};
+  function consume(p){
+    // No sustituir un evento nuevo por otro retrasado en la cola del dispositivo.
+    if(current&&p.ts<current.ts)return;
+    // Una nueva activacion vuelve a mostrar un aviso ocultado.
+    if(p.event==='inicio'||p.event==='repetido'||!current||(p.active&&!current.active))hidden=false;
+    current=p;show();
+  }
+  async function poll(){
+    if(client!==owner){
+      owner=client;reset();
+    }
+    if(!owner||!peer||busy||document.hidden)return;
+    const c=owner, target=peer;busy=true;
+    try{
+      const messages=await c.getMessages(target,lastId?{limit:100,minId:lastId}:{limit:100});
+      if(c!==client||c!==owner)return;
+      const ordered=Array.from(messages||[]).sort((a,b)=>a.id-b.id);
+      for(const m of ordered){
+        if(!Number.isSafeInteger(m.id)||m.id<=lastId)continue;
+        lastId=m.id;
+        const p=parse(m);if(p)consume(p);
+      }
+    }catch(_){/* Reintenta sin interferir con exchange() ni modificar la sesion. */}
+    finally{busy=false;}
+  }
+  const originalLogout=logout;
+  logout=function(){const r=originalLogout.apply(this,arguments);if(client!==owner){owner=client;reset();}return r;};
+  setInterval(poll,5000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll();});
+  poll();
+})();
+
+</script>
+</body></html>
