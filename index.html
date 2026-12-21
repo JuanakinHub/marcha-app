@@ -267,4 +267,91 @@ async function syncSettings(){
  finally{requestPending=false}
 }
 setInterval(()=>{if(page==='telemetry'&&unlocked&&client&&!requestPending&&!document.hidden)refreshStatus()},30000);
-render();</script></body></html>
+render();</script><script>
+// MARCHA: nuevo controlador, no modifica los otros apartados.
+function mountMarchaTests(root,rpc,kind){
+ const names={force:'Fuerza',speed:'Velocidad',steps:'Pasos sin parar'};
+ const stateNames={idle:'Sin prueba',waiting:'Esperando movimiento',running:'En curso',completed:'Finalizada',cancelled:'Cancelada',error:'Prueba no válida'};
+ const errors={sensor_not_ready:'Sensor real pendiente de confirmar.',busy:'Ya hay una prueba activa en la muleta.',pending_publish:'El resultado anterior aún está pendiente de enviar.',test_not_found:'La prueba ya no está disponible en memoria.',invalid_request:'Parámetros no válidos.',no_movement:'No se detectó movimiento.',not_enough_steps:'No se detectaron suficientes oscilaciones.',invalid_force:'Lectura de fuerza no válida.',counter_reset:'Se reinició el contador.',hardware_not_confirmed:'Hardware aún no confirmado.'};
+ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const id=()=>Array.from(crypto.getRandomValues(new Uint8Array(12)),v=>v.toString(16).padStart(2,'0')).join('');
+ root.innerHTML='<section class="panel"><h2>Test de '+(kind==='steps'?'pasos sin parar':names[kind].toLowerCase())+'</h2><p data-ready>Consulta primero la disponibilidad de los sensores.</p><form data-form>'+
+ (kind==='force'?'<label class="field">Duración (s)<input name="duration" type="number" min="1" max="120" value="10" required></label>':
+ (kind==='speed'?'<label class="field">Distancia conocida (m)<input name="distance" type="number" min="0.5" max="1000" step="0.1" value="5" required></label>':'')+'<label class="field">Parada tras ausencia de oscilaciones (s)<input name="pause" type="number" min="1" max="10" step="0.1" value="3" required></label><small>La ESP32 estima el tiempo entre la primera y última oscilación detectadas; no equivale a una medición clínica validada.</small>')+
+ '<button data-start class="primary wide" disabled>Iniciar test</button></form><button data-refresh class="wide">Consultar estado / resultado</button><button data-finish class="wide" disabled>Finalizar</button><button data-cancel class="wide" disabled>Cancelar</button><div data-result></div><p data-status role="status" aria-live="polite"></p></section>';
+ const q=s=>root.querySelector(s), status=s=>{q('[data-status]').textContent=s};
+ let state=null,busy=false;
+ const active=()=>state&&['waiting','running'].includes(state.state);
+ const ready=()=>state&&(kind==='force'?state.force_ready===true:state.motion_ready===true);
+ const updateButtons=()=>{
+  q('[data-start]').disabled=busy||!ready()||active();
+  q('[data-refresh]').disabled=busy;
+  q('[data-finish]').disabled=busy||!active()||state.kind!==kind;
+  q('[data-cancel]').disabled=busy||!active()||state.kind!==kind;
+ };
+ const metric=(label,v,u='')=>typeof v==='number'&&Number.isFinite(v)?'<div><strong>'+esc(label)+':</strong> '+esc(v.toLocaleString('es-ES',{maximumFractionDigits:2}))+' '+esc(u)+'</div>':'';
+ function apply(s){
+  if(!s||typeof s.state!=='string')return;
+  state=s;
+  q('[data-ready]').textContent=ready()?'Sensores declarados disponibles en el firmware.':'Sensor pendiente de instalar, calibrar o habilitar; inicio bloqueado.';
+  q('[data-result]').innerHTML='<div class="panel"><strong>'+esc(stateNames[s.state]||s.state)+(s.kind?' · '+esc(names[s.kind]||s.kind):'')+'</strong>'+
+   (s.kind&&s.kind!==kind?'<p>La última prueba corresponde a otro apartado.</p>':'')+
+   metric('Tiempo',typeof s.elapsed_ms==='number'?s.elapsed_ms/1000:undefined,'s')+metric('Muestras',s.samples)+
+   metric('Fuerza media',s.mean_n,'N')+metric('Fuerza máxima',s.max_n,'N')+metric('Oscilaciones estimadas',s.supports)+
+   metric('Cadencia',s.cadence_apm,'oscilaciones/min')+metric('Distancia introducida',s.distance_m,'m')+metric('Velocidad estimada',s.speed_m_s,'m/s')+
+   (s.reason&&s.state==='error'?'<p>'+esc(errors[s.reason]||s.reason)+'</p>':'')+'</div>';
+  updateButtons();
+ }
+ async function run(method,params){
+  if(busy)return;busy=true;updateButtons();status('Esperando respuesta de la ESP32…');
+  try{const r=await rpc(method,params);if(r?.test)apply(r.test);
+   if(r?.ok!==true)throw Error(errors[r?.error]||r?.error||'Sin confirmación de la ESP32');
+   status('Estado confirmado por la ESP32.');
+  }catch(e){status(String(e.message||e)+'. Consulta el estado antes de reintentar.');}
+  finally{busy=false;updateButtons();}
+ }
+ q('[data-refresh]').onclick=()=>run('marcha_test_status',{});
+ q('[data-form]').onsubmit=e=>{
+   e.preventDefault();if(!ready()||busy||active())return;
+   const f=e.currentTarget.elements,p={test_id:id(),kind};
+   if(kind==='force')p.duration_s=Number(f.duration.value);else{p.pause_ms=Math.round(Number(f.pause.value)*1000);if(kind==='speed')p.distance_m=Number(f.distance.value);}
+   run('marcha_test_start',p);
+ };
+ q('[data-finish]').onclick=()=>{if(active()&&state.kind===kind)run('marcha_test_finish',{test_id:state.test_id});};
+ q('[data-cancel]').onclick=()=>{if(active()&&state.kind===kind&&confirm('¿Cancelar esta prueba?'))run('marcha_test_cancel',{test_id:state.test_id});};
+ updateButtons();
+}
+
+</script><script>
+// Ampliar el render original, conservando todas sus páginas y lógica.
+(function(){
+ const originalRender=render;
+ render=function(){
+   originalRender();
+   if(!['force','speed','steps'].includes(page))return;
+   const root=document.getElementById('app');
+   for(const node of root.querySelectorAll('.panel.muted')){
+     if(node.textContent.trim()==='Prueba pendiente de implementación.')node.hidden=true;
+   }
+   const target=document.createElement('div');target.id='marcha-test-extension';root.appendChild(target);
+   mountMarchaTests(target,remoteCall,page);
+ };
+ render();
+})();
+(function(){
+ const originalRemoteCall=remoteCall;
+ remoteCall=async function(method,params){
+   const r=await originalRemoteCall(method,params);
+   if(r?.outputs_enabled===false && ['alarms','signal'].includes(page)){
+     const root=document.getElementById('remote-controls');
+     if(root&&!root.querySelector('[data-output-warning]')){
+       const warning=document.createElement('p');warning.dataset.outputWarning='true';warning.className='panel muted';
+       warning.textContent='Las alarmas se pueden guardar, pero las nuevas salidas físicas están desactivadas hasta confirmar el hardware.';
+       root.prepend(warning);
+     }
+   }
+   return r;
+ };
+})();
+
+</script></body></html>
